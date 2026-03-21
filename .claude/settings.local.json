@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "additionalDirectories": [
+      "D:\\Dev\\opensim-core",
+      "D:\\Dev\\RLMuscle-dev",
+      "D:\\Dev\\Houdini-VBD"
+    ]
+  }
+}
