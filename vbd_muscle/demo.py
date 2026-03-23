@@ -11,6 +11,7 @@ from .vbd_muscle import (
     _afl_np, _pfl_np,
     ModelBuilder, SolverVBD, build_mcs_coloring,
     activation_dynamics,
+    force_velocity,
 )
 
 
@@ -25,7 +26,8 @@ def activation_dynamics_step(excitation, activation, dt, tau_a=0.015, tau_d=0.06
     return float(np.clip(a_new, 0.0, 1.0))
 
 
-def compute_vbd_fiber_data(pos_np, tet_indices_np, tet_poses_np, fiber_dirs_np, activation):
+def compute_vbd_fiber_data(pos_np, tet_indices_np, tet_poses_np, fiber_dirs_np,
+                           activation, dt=0.001, v_max=10.0, l_prev_mean=None):
     """Compute fiber stretch and normalized forces from current VBD state.
 
     Returns dict with mean/min/max normalized fiber length and mean normalized forces.
@@ -49,13 +51,21 @@ def compute_vbd_fiber_data(pos_np, tet_indices_np, tet_poses_np, fiber_dirs_np, 
         f_active[e] = float(activation * _afl_np(l_tilde))
         f_passive[e] = float(_pfl_np(l_tilde))
 
+    l_mean = float(stretches.mean())
+    if l_prev_mean is not None and dt > 0:
+        v_mean = (l_mean - l_prev_mean) / (dt * v_max)
+        fv = float(force_velocity(np.clip(v_mean, -1.0, 1.0)))
+    else:
+        fv = 1.0  # isometric assumption for first sample
+
     return {
-        'l_mean': float(stretches.mean()),
+        'l_mean': l_mean,
         'l_min': float(stretches.min()),
         'l_max': float(stretches.max()),
         'f_active': float(f_active.mean()),
         'f_passive': float(f_passive.mean()),
         'f_total': float((f_active + f_passive).mean()),
+        'f_velocity': fv,
     }
 
 
@@ -63,7 +73,7 @@ def compute_vbd_fiber_data(pos_np, tet_indices_np, tet_poses_np, fiber_dirs_np, 
 # Plotting
 # ============================================================================
 
-def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None):
+def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None, label="default"):
     """Create 2x2 comparison figure: trajectory, fiber length, F-L curve, force.
 
     Args:
@@ -71,6 +81,7 @@ def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None):
         vbd_y: VBD ball Y position array.
         vbd_fiber: list of dicts from compute_vbd_fiber_data per step.
         osim_data: dict from build_and_run_opensim, or None.
+        label: experiment label for output filenames.
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -85,6 +96,7 @@ def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None):
     vbd_f_active = np.array([d['f_active'] for d in vbd_fiber])
     vbd_f_passive = np.array([d['f_passive'] for d in vbd_fiber])
     vbd_f_total = np.array([d['f_total'] for d in vbd_fiber])
+    vbd_fv = np.array([d['f_velocity'] for d in vbd_fiber])
 
     # --- (0,0) Ball Y position vs time ---
     ax = axes[0, 0]
@@ -143,6 +155,7 @@ def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None):
     ax.plot(vbd_t, vbd_f_active, "b-", linewidth=1.0, label="VBD active")
     ax.plot(vbd_t, vbd_f_passive, "b--", linewidth=1.0, alpha=0.6, label="VBD passive")
     ax.plot(vbd_t, vbd_f_total, "b-", linewidth=1.5, alpha=0.8, label="VBD total")
+    ax.plot(vbd_t, vbd_fv, "b:", linewidth=1.0, alpha=0.8, label="VBD f_V")
     if has_osim:
         fmax = osim_data.get('max_iso_force', 1.0)
         ax.plot(osim_data['times'], osim_data['active_forces'] / fmax, "r-",
@@ -159,27 +172,27 @@ def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None):
 
     plt.tight_layout()
     os.makedirs("output", exist_ok=True)
-    fig.savefig("output/vbd_muscle_demo.png", dpi=150)
-    print("Plot saved to output/vbd_muscle_demo.png")
+    fig.savefig(f"output/vbd_muscle_demo_{label}.png", dpi=150)
+    print(f"Plot saved to output/vbd_muscle_demo_{label}.png")
     plt.close(fig)
 
     # --- Save CSV data ---
     import csv
 
     # VBD data
-    vbd_csv = "output/vbd_muscle_demo_vbd.csv"
+    vbd_csv = f"output/vbd_muscle_demo_{label}_vbd.csv"
     with open(vbd_csv, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["time", "ball_y", "norm_fiber_length", "f_active", "f_passive", "f_total"])
+        w.writerow(["time", "ball_y", "norm_fiber_length", "f_active", "f_passive", "f_total", "f_velocity"])
         for i in range(len(vbd_t)):
             w.writerow([vbd_t[i], vbd_y[i], vbd_l_mean[i],
-                        vbd_f_active[i], vbd_f_passive[i], vbd_f_total[i]])
+                        vbd_f_active[i], vbd_f_passive[i], vbd_f_total[i], vbd_fv[i]])
     print(f"VBD CSV saved to {vbd_csv}")
 
     # OpenSim data
     if has_osim:
         fmax = osim_data.get('max_iso_force', 1.0)
-        osim_csv = "output/vbd_muscle_demo_opensim.csv"
+        osim_csv = f"output/vbd_muscle_demo_{label}_opensim.csv"
         with open(osim_csv, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["time", "ball_y", "norm_fiber_length",
@@ -204,7 +217,8 @@ def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None):
 # Demo
 # ============================================================================
 
-def run_demo(device="cuda:0"):
+def run_demo(device="cuda:0", label="default", mu=5_000.0, lmbd=500_000.0,
+             t_end=0.5, excitation_ramp=0.1, n_iterations=50, osim_data=None):
     """Run VBD muscle demo with OpenSim comparison."""
     import warp as wp
 
@@ -213,18 +227,13 @@ def run_demo(device="cuda:0"):
     muscle_radius = 0.01    # m
     ball_mass = 0.5         # kg
     sigma0 = 300_000.0      # Pa (peak isometric stress)
-    mu = 5_000.0            # Pa (shear modulus)
-    lmbd = 500_000.0        # Pa (bulk modulus)
     k_damp = 0.01
     density = 1060.0        # kg/m^3
     dt = 0.001              # 1 ms
-    n_iterations = 20
-    t_end = 0.5             # s
     n_steps = int(t_end / dt)
 
-    # Excitation: ramp 0->1 over 0.1s, then hold at 1.0
-    def excitation_func(t):
-        return min(t / 0.1, 1.0)
+    # Excitation: ramp 0->1 over excitation_ramp seconds, then hold at 1.0
+    excitation_func = lambda t: min(t / excitation_ramp, 1.0)
 
     # --- Check device ---
     try:
@@ -237,7 +246,7 @@ def run_demo(device="cuda:0"):
     # VBD simulation
     # ==========================================================
     print("=" * 60)
-    print("VBD Muscle Demo")
+    print(f"VBD Muscle Demo [{label}]")
     print("=" * 60)
 
     builder = ModelBuilder()
@@ -275,6 +284,7 @@ def run_demo(device="cuda:0"):
     vbd_positions = []
     vbd_fiber_data = []
     activation = 0.0
+    l_prev_mean = None
 
     t0 = time.time()
     for step in range(n_steps):
@@ -282,7 +292,7 @@ def run_demo(device="cuda:0"):
         exc = excitation_func(t)
         activation = activation_dynamics_step(exc, activation, dt)
 
-        solver.step(state_in, state_out, dt, activation=activation)
+        solver.step(state_in, state_out, dt, activation=activation, v_max=10.0)
         state_in, state_out = state_out, state_in
 
         # Record bottom vertex average Y and fiber data
@@ -291,15 +301,11 @@ def run_demo(device="cuda:0"):
         vbd_times.append(t + dt)
         vbd_positions.append(bottom_y)
 
-        # Sample fiber data every 5 steps (avoid overhead)
-        if (step + 1) % 5 == 0 or step == 0:
-            fd = compute_vbd_fiber_data(pos_np, tet_idx_np, tet_poses_np,
-                                        fiber_dirs_np, activation)
-            vbd_fiber_data.append(fd)
-        else:
-            vbd_fiber_data.append(vbd_fiber_data[-1] if vbd_fiber_data else
-                                  {'l_mean': 1.0, 'l_min': 1.0, 'l_max': 1.0,
-                                   'f_active': 0.0, 'f_passive': 0.0, 'f_total': 0.0})
+        fd = compute_vbd_fiber_data(pos_np, tet_idx_np, tet_poses_np,
+                                    fiber_dirs_np, activation,
+                                    dt=dt, v_max=10.0, l_prev_mean=l_prev_mean)
+        l_prev_mean = fd['l_mean']
+        vbd_fiber_data.append(fd)
 
         if (step + 1) % 50 == 0:
             print(f"  Step {step+1:4d}/{n_steps}: t={t+dt:.4f}, "
@@ -315,25 +321,35 @@ def run_demo(device="cuda:0"):
     # ==========================================================
     # OpenSim comparison
     # ==========================================================
-    osim_data = None
-    try:
-        print("Running OpenSim comparison...")
-        from .example_opensim import osim_sliding_ball
-        osim_data = osim_sliding_ball(
-            muscle_length, ball_mass, sigma0, muscle_radius,
-            excitation_func, t_end, dt=dt)
-    except Exception as e:
-        print(f"OpenSim comparison failed: {e}")
-        import traceback
-        traceback.print_exc()
+    if osim_data is None:
+        try:
+            print("Running OpenSim comparison...")
+            from .example_opensim import osim_sliding_ball
+            osim_data = osim_sliding_ball(
+                muscle_length, ball_mass, sigma0, muscle_radius,
+                excitation_func, t_end, dt=dt)
+        except Exception as e:
+            print(f"OpenSim comparison failed: {e}")
+            import traceback
+            traceback.print_exc()
+    else:
+        print("Reusing provided OpenSim data.")
 
     # ==========================================================
     # Plot results
     # ==========================================================
-    plot_results(vbd_t, vbd_y, vbd_fiber_data, osim_data)
+    plot_results(vbd_t, vbd_y, vbd_fiber_data, osim_data, label=label)
 
     print("\nDone.")
+    return osim_data
 
 
 if __name__ == "__main__":
-    run_demo()
+    # Run 1: default params with fV
+    osim = run_demo(label="default")
+
+    # Run 2: low SNH stiffness (reuse OpenSim -- same t_end and excitation)
+    run_demo(label="low_snh", mu=500.0, lmbd=50_000.0, osim_data=osim)
+
+    # Run 3: quasi-static (re-run OpenSim -- different t_end and excitation_ramp)
+    run_demo(label="quasistatic", t_end=2.0, excitation_ramp=1.0)
