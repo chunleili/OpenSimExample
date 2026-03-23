@@ -14,8 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np
 import matplotlib.pyplot as plt
 
-from vbd_muscle.dgf_curves import active_force_length, passive_force_length
-from vbd_muscle.activation import activation_dynamics
+from vbd_muscle import active_force_length, passive_force_length, activation_dynamics
 
 # -----------------------------------------------------------------------
 # Muscle parameters (matching validation_level0_single_muscle.py)

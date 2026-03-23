@@ -11,8 +11,7 @@ References:
 
 import warp as wp
 import numpy as np
-import os
-import time
+
 
 # ============================================================================
 # DGF 2016 constants
@@ -25,25 +24,93 @@ b13, b23, b33, b43 = 0.1, 1.0, 0.353553390593274, 0.0
 KPE = 4.0
 
 # ============================================================================
-# NumPy helper functions for DGF curves (for plotting)
+# NumPy helper functions for DGF curves
 # ============================================================================
+# Force-velocity curve parameters
+d1_fv = -0.3211346127989808
+d2_fv = -8.149
+d3_fv = -0.374
+d4_fv = 0.8825327733249912
+
 
 def _gaussian_like_np(x, b1, b2, b3, b4):
     return b1 * np.exp(-0.5 * (x - b2) ** 2 / (b3 + b4 * x) ** 2)
 
-def _afl_np(l_norm):
-    """Active force-length multiplier."""
-    return (_gaussian_like_np(l_norm, b11, b21, b31, b41)
-            + _gaussian_like_np(l_norm, b12, b22, b32, b42)
-            + _gaussian_like_np(l_norm, b13, b23, b33, b43))
 
-def _pfl_np(l_norm, e0=0.6, min_nl=0.2):
-    """Passive force-length multiplier."""
+def _gaussian_like_deriv_np(x, b1, b2, b3, b4):
+    s = b3 + b4 * x
+    return (b1 * np.exp(-(b2 - x) ** 2 / (2.0 * s ** 2))
+            * (b2 - x) * (b3 + b2 * b4)) / s ** 3
+
+
+def active_force_length(l_norm, scale=1.0):
+    """Active force-length multiplier f_L(l~)."""
     l_norm = np.asarray(l_norm, dtype=float)
-    offset = np.exp(KPE * (min_nl - 1.0) / e0)
+    x = (l_norm - 1.0) / scale + 1.0
+    return (_gaussian_like_np(x, b11, b21, b31, b41)
+            + _gaussian_like_np(x, b12, b22, b32, b42)
+            + _gaussian_like_np(x, b13, b23, b33, b43))
+
+
+def active_force_length_deriv(l_norm, scale=1.0):
+    """Derivative df_L / dl~."""
+    l_norm = np.asarray(l_norm, dtype=float)
+    x = (l_norm - 1.0) / scale + 1.0
+    return (1.0 / scale) * (
+        _gaussian_like_deriv_np(x, b11, b21, b31, b41)
+        + _gaussian_like_deriv_np(x, b12, b22, b32, b42)
+        + _gaussian_like_deriv_np(x, b13, b23, b33, b43))
+
+
+def passive_force_length(l_norm, e0=0.6, min_norm_fiber_length=0.2):
+    """Passive force-length multiplier f_PE(l~)."""
+    l_norm = np.asarray(l_norm, dtype=float)
+    offset = np.exp(KPE * (min_norm_fiber_length - 1.0) / e0)
     denom = np.exp(KPE) - offset
     exponent = np.clip(KPE * (l_norm - 1.0) / e0, -50.0, 50.0)
     return (np.exp(exponent) - offset) / denom
+
+
+def passive_force_length_deriv(l_norm, e0=0.6, min_norm_fiber_length=0.2):
+    """Derivative df_PE / dl~."""
+    l_norm = np.asarray(l_norm, dtype=float)
+    offset = np.exp(KPE * (min_norm_fiber_length - 1.0) / e0)
+    denom = np.exp(KPE) - offset
+    exponent = np.clip(KPE * (l_norm - 1.0) / e0, -50.0, 50.0)
+    return (KPE / e0) * np.exp(exponent) / denom
+
+
+def force_velocity(v_norm):
+    """Force-velocity multiplier f_V(v~)."""
+    v_norm = np.asarray(v_norm, dtype=float)
+    inner = d2_fv * v_norm + d3_fv
+    return d1_fv * np.log(inner + np.sqrt(inner ** 2 + 1.0)) + d4_fv
+
+
+def force_velocity_inverse(fv):
+    """Inverse of force-velocity curve: v~ = f_V^{-1}(f_V)."""
+    fv = np.asarray(fv, dtype=float)
+    return (np.sinh((fv - d4_fv) / d1_fv) - d3_fv) / d2_fv
+
+
+def activation_dynamics(excitation, activation, dt,
+                        tau_a=0.015, tau_d=0.060, smoothing=10.0):
+    """Advance activation by one time step (implicit Euler).
+
+    da/dt = (e - a) / tau(e, a)
+    tau = tau_a + (tau_d - tau_a) * 0.5 * (1 - tanh(smoothing * (e - a)))
+    """
+    e = np.asarray(excitation, dtype=float)
+    a = np.asarray(activation, dtype=float)
+    sigma = 0.5 * (1.0 + np.tanh(smoothing * (e - a)))
+    tau = tau_a * sigma + tau_d * (1.0 - sigma)
+    a_new = (a + dt * e / tau) / (1.0 + dt / tau)
+    return np.clip(a_new, 0.0, 1.0)
+
+
+# Backward-compatible aliases
+_afl_np = active_force_length
+_pfl_np = passive_force_length
 
 # ============================================================================
 # Warp init
@@ -631,41 +698,33 @@ class ModelBuilder:
 # Graph coloring (simple greedy)
 # ============================================================================
 
-def build_greedy_coloring(model, tet_indices_list):
-    """Simple greedy graph coloring for Gauss-Seidel parallel VBD."""
+def build_mcs_coloring(model, tet_indices_list):
+    """MCS graph coloring for Gauss-Seidel parallel VBD.
+
+    Uses the MCS algorithm from graph_coloring module, which typically produces
+    30-50% fewer colors than simple greedy coloring.
+    """
+    from .graph_coloring import (
+        construct_tetmesh_graph_edges,
+        color_graph,
+        ColoringAlgorithm,
+    )
+
     n = model.particle_count
-    # Build adjacency graph (vertex-vertex through shared tets)
-    neighbors = [set() for _ in range(n)]
-    for tet in tet_indices_list:
-        verts = [int(v) for v in tet]
-        for a in verts:
-            for b in verts:
-                if a != b:
-                    neighbors[a].add(b)
+    tet_np = np.array(tet_indices_list, dtype=np.int32)
+    edges_np = construct_tetmesh_graph_edges(tet_np, tet_active_mask=None)
+    edge_indices_wp = wp.array(edges_np, dtype=int, device="cpu")
 
-    colors = [-1] * n
-    num_colors = 0
-    for v in range(n):
-        used = set()
-        for nb in neighbors[v]:
-            if colors[nb] >= 0:
-                used.add(colors[nb])
-        c = 0
-        while c in used:
-            c += 1
-        colors[v] = c
-        if c >= num_colors:
-            num_colors = c + 1
-
-    # Group vertices by color
-    groups = [[] for _ in range(num_colors)]
-    for v in range(n):
-        groups[colors[v]].append(v)
+    color_groups = color_graph(
+        n, edge_indices_wp,
+        balance_colors=True,
+        algorithm=ColoringAlgorithm.MCS,
+    )
 
     model.particle_color_groups = [
-        wp.array(g, dtype=wp.int32, device=model.device) for g in groups if len(g) > 0
+        wp.array(g, dtype=wp.int32, device=model.device) for g in color_groups if len(g) > 0
     ]
-    print(f"Greedy coloring: {n} vertices -> {len(model.particle_color_groups)} colors")
+    print(f"MCS coloring: {n} vertices -> {len(model.particle_color_groups)} colors")
 
 
 # ============================================================================
@@ -824,423 +883,3 @@ def generate_cylinder_mesh_y(length, radius, n_axial=6, n_radial=2, n_circ=8):
     tets = tets[valid]
 
     return nodes, tets
-
-
-# ============================================================================
-# Activation dynamics
-# ============================================================================
-
-def activation_dynamics_step(excitation, activation, dt, tau_a=0.015, tau_d=0.060):
-    """One implicit Euler step of DGF activation dynamics."""
-    tau = tau_a + (tau_d - tau_a) * 0.5 * (1.0 - np.tanh(10.0 * (excitation - activation)))
-    a_new = (activation + dt * excitation / tau) / (1.0 + dt / tau)
-    return float(np.clip(a_new, 0.0, 1.0))
-
-
-def compute_vbd_fiber_data(pos_np, tet_indices_np, tet_poses_np, fiber_dirs_np, activation):
-    """Compute fiber stretch and normalized forces from current VBD state.
-
-    Returns dict with mean/min/max normalized fiber length and mean normalized forces.
-    """
-    n_tets = len(tet_indices_np)
-    stretches = np.empty(n_tets)
-    f_active = np.empty(n_tets)
-    f_passive = np.empty(n_tets)
-
-    for e in range(n_tets):
-        i, j, k, l = tet_indices_np[e]
-        v0, v1, v2, v3 = pos_np[i], pos_np[j], pos_np[k], pos_np[l]
-        Ds = np.column_stack([v1 - v0, v2 - v0, v3 - v0])
-        F = Ds @ tet_poses_np[e]
-
-        d0 = fiber_dirs_np[e]
-        Fd0 = F @ d0
-        l_tilde = max(np.linalg.norm(Fd0), 1e-8)
-
-        stretches[e] = l_tilde
-        f_active[e] = float(activation * _afl_np(l_tilde))
-        f_passive[e] = float(_pfl_np(l_tilde))
-
-    return {
-        'l_mean': float(stretches.mean()),
-        'l_min': float(stretches.min()),
-        'l_max': float(stretches.max()),
-        'f_active': float(f_active.mean()),
-        'f_passive': float(f_passive.mean()),
-        'f_total': float((f_active + f_passive).mean()),
-    }
-
-
-# ============================================================================
-# OpenSim comparison model
-# ============================================================================
-
-def build_and_run_opensim(muscle_length, ball_mass, sigma0, muscle_radius,
-                          excitation_func, t_end, dt=0.001):
-    """Build OpenSim 1-DOF model and run forward simulation.
-
-    SliderJoint along Y-axis (default axis). Coordinate = displacement of ball
-    from its initial position (which is at the origin, muscle_length below ceiling).
-    Muscle spans from ceiling (0, muscle_length, 0) down to ball body frame.
-
-    Returns dict with 'times', 'positions', 'forces', 'norm_fiber_lengths',
-    'active_forces', 'passive_forces', or None if opensim unavailable.
-    """
-    try:
-        import opensim as osim
-    except ImportError:
-        print("OpenSim not available — skipping comparison.")
-        return None
-
-    # Match VBD: max_isometric_force = sigma0 * PCSA
-    pcsa = np.pi * muscle_radius ** 2
-    max_isometric_force = sigma0 * pcsa
-
-    # --- Build model ---
-    model = osim.Model()
-    model.setName("vbd_muscle_comparison")
-    model.set_gravity(osim.Vec3(0, -9.81, 0))
-
-    # Body = iron ball at origin
-    body = osim.Body("ball", ball_mass, osim.Vec3(0), osim.Inertia(0.001))
-    model.addBody(body)
-
-    # SliderJoint: default axis is X in parent. We want Y motion.
-    # Simple approach: ground -> slider -> body.
-    # The slider coordinate moves the body along its default axis.
-    # We orient the joint so its axis aligns with Y.
-    joint = osim.SliderJoint("slider",
-                             model.getGround(), osim.Vec3(0), osim.Vec3(0, 0, np.pi/2),
-                             body, osim.Vec3(0), osim.Vec3(0, 0, np.pi/2))
-    coord = joint.updCoordinate()
-    coord.setName("height")
-    coord.setDefaultValue(0.0)  # ball starts at ground origin
-    coord.setRangeMin(-1.0)
-    coord.setRangeMax(1.0)
-    coord.set_clamped(False)
-    model.addJoint(joint)
-
-    # Muscle: origin at ceiling, insertion on ball
-    muscle = osim.DeGrooteFregly2016Muscle()
-    muscle.setName("muscle")
-    muscle.set_max_isometric_force(max_isometric_force)
-    muscle.set_optimal_fiber_length(muscle_length)
-    muscle.set_tendon_slack_length(0.001)
-    muscle.set_pennation_angle_at_optimal(0.0)
-    muscle.set_fiber_damping(0.01)
-    muscle.set_max_contraction_velocity(10.0)
-    muscle.set_ignore_tendon_compliance(True)
-    muscle.set_ignore_activation_dynamics(False)
-    muscle.addNewPathPoint("origin", model.updGround(),
-                           osim.Vec3(0, muscle_length, 0))
-    muscle.addNewPathPoint("insertion", body, osim.Vec3(0, 0, 0))
-    model.addForce(muscle)
-
-    # Prescribed excitation
-    controller = osim.PrescribedController()
-    controller.addActuator(muscle)
-    pwl = osim.PiecewiseLinearFunction()
-    n_pts = int(t_end / dt) + 2
-    for i in range(n_pts):
-        t = i * dt
-        pwl.addPoint(t, float(excitation_func(t)))
-    controller.prescribeControlForActuator("muscle", pwl)
-    model.addController(controller)
-
-    model.finalizeConnections()
-    state = model.initSystem()
-
-    print(f"OpenSim model: F_max={max_isometric_force:.1f}N, "
-          f"L_opt={muscle_length:.3f}m, ball={ball_mass}kg")
-
-    # --- Forward simulation ---
-    manager = osim.Manager(model)
-    manager.setIntegratorAccuracy(1e-5)
-    manager.initialize(state)
-
-    times, positions, forces = [], [], []
-    norm_fiber_lengths, active_forces, passive_forces = [], [], []
-    n_steps = int(t_end / dt)
-    print(f"Running OpenSim forward: {n_steps} steps...")
-
-    msl = osim.DeGrooteFregly2016Muscle.safeDownCast(
-        model.getForceSet().get("muscle"))
-
-    for step in range(n_steps):
-        t_target = (step + 1) * dt
-        try:
-            state = manager.integrate(t_target)
-        except Exception as e:
-            print(f"  OpenSim error at t={t_target:.4f}: {e}")
-            break
-
-        model.realizeDynamics(state)
-        coord_val = model.getCoordinateSet().get("height").getValue(state)
-        ball_y = coord_val
-
-        force = abs(msl.getActuation(state))
-        nfl = msl.getNormalizedFiberLength(state)
-        af = msl.getActiveFiberForce(state)
-        pf = msl.getPassiveFiberForce(state)
-
-        times.append(state.getTime())
-        positions.append(ball_y)
-        forces.append(force)
-        norm_fiber_lengths.append(nfl)
-        active_forces.append(af)
-        passive_forces.append(pf)
-
-        if (step + 1) % 100 == 0:
-            print(f"  step {step+1}/{n_steps}: t={state.getTime():.4f}, "
-                  f"y={ball_y:.4f}, nfl={nfl:.4f}, F={force:.1f}")
-
-    return {
-        'times': np.array(times),
-        'positions': np.array(positions),
-        'forces': np.array(forces),
-        'norm_fiber_lengths': np.array(norm_fiber_lengths),
-        'active_forces': np.array(active_forces),
-        'passive_forces': np.array(passive_forces),
-        'max_iso_force': max_isometric_force,
-    }
-
-
-# ============================================================================
-# Plotting
-# ============================================================================
-
-def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None):
-    """Create 2x2 comparison figure: trajectory, fiber length, F-L curve, force.
-
-    Args:
-        vbd_t: VBD time array.
-        vbd_y: VBD ball Y position array.
-        vbd_fiber: list of dicts from compute_vbd_fiber_data per step.
-        osim_data: dict from build_and_run_opensim, or None.
-    """
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-
-    has_osim = osim_data is not None and len(osim_data.get('times', [])) > 0
-
-    # Extract VBD fiber arrays
-    vbd_l_mean = np.array([d['l_mean'] for d in vbd_fiber])
-    vbd_f_active = np.array([d['f_active'] for d in vbd_fiber])
-    vbd_f_passive = np.array([d['f_passive'] for d in vbd_fiber])
-    vbd_f_total = np.array([d['f_total'] for d in vbd_fiber])
-
-    # --- (0,0) Ball Y position vs time ---
-    ax = axes[0, 0]
-    ax.plot(vbd_t, vbd_y, "b-", linewidth=1.5, label="VBD")
-    if has_osim:
-        ax.plot(osim_data['times'], osim_data['positions'], "r--", linewidth=1.5, label="OpenSim")
-    ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Ball Y position (m)")
-    ax.set_title("Ball Trajectory")
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-
-    # --- (0,1) Normalized fiber length vs time ---
-    ax = axes[0, 1]
-    ax.plot(vbd_t, vbd_l_mean, "b-", linewidth=1.5, label="VBD (mean)")
-    if has_osim:
-        ax.plot(osim_data['times'], osim_data['norm_fiber_lengths'], "r--",
-                linewidth=1.5, label="OpenSim")
-    ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Normalized fiber length")
-    ax.set_title("Fiber Length Over Time")
-    ax.axhline(y=1.0, color='gray', linestyle=':', alpha=0.5, label="Optimal ($\\tilde{l}$=1)")
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-
-    # --- (1,0) F-L curve with operating points ---
-    ax = axes[1, 0]
-    l_norm = np.linspace(0.2, 1.8, 200)
-    fa = _afl_np(l_norm)
-    fp = _pfl_np(l_norm)
-    ftotal = fa + fp  # total at a=1
-
-    ax.plot(l_norm, fa, "b-", linewidth=1.0, alpha=0.4, label="Active $f_L$")
-    ax.plot(l_norm, fp, "g-", linewidth=1.0, alpha=0.4, label="Passive $f_{PE}$")
-    ax.plot(l_norm, ftotal, "k--", linewidth=1.0, alpha=0.4, label="Total (a=1)")
-
-    # VBD operating trajectory
-    ax.scatter(vbd_l_mean, vbd_f_total, c=vbd_t, cmap='Blues', s=3, zorder=5, label="VBD trajectory")
-    if has_osim:
-        # Normalize OpenSim forces to max_iso_force to get normalized force
-        fmax = osim_data.get('max_iso_force', 1.0)
-        osim_nfl = osim_data['norm_fiber_lengths']
-        osim_norm_force = osim_data['forces'] / fmax
-        ax.scatter(osim_nfl, osim_norm_force, c=osim_data['times'],
-                   cmap='Reds', s=3, zorder=5, label="OpenSim trajectory")
-
-    ax.set_xlabel("Normalized fiber length ($\\tilde{l}$)")
-    ax.set_ylabel("Normalized force")
-    ax.set_title("Force-Length Operating Points")
-    ax.legend(fontsize=8)
-    ax.grid(True, alpha=0.3)
-    ax.set_xlim(0.2, 1.8)
-    ax.set_ylim(-0.05, 2.0)
-
-    # --- (1,1) Force vs time ---
-    ax = axes[1, 1]
-    ax.plot(vbd_t, vbd_f_active, "b-", linewidth=1.0, label="VBD active")
-    ax.plot(vbd_t, vbd_f_passive, "b--", linewidth=1.0, alpha=0.6, label="VBD passive")
-    ax.plot(vbd_t, vbd_f_total, "b-", linewidth=1.5, alpha=0.8, label="VBD total")
-    if has_osim:
-        fmax = osim_data.get('max_iso_force', 1.0)
-        ax.plot(osim_data['times'], osim_data['active_forces'] / fmax, "r-",
-                linewidth=1.0, label="OpenSim active")
-        ax.plot(osim_data['times'], osim_data['passive_forces'] / fmax, "r--",
-                linewidth=1.0, alpha=0.6, label="OpenSim passive")
-        ax.plot(osim_data['times'], osim_data['forces'] / fmax, "r-",
-                linewidth=1.5, alpha=0.8, label="OpenSim total")
-    ax.set_xlabel("Time (s)")
-    ax.set_ylabel("Normalized force")
-    ax.set_title("Fiber Force Over Time")
-    ax.legend(fontsize=8)
-    ax.grid(True, alpha=0.3)
-
-    plt.tight_layout()
-    os.makedirs("output", exist_ok=True)
-    fig.savefig("output/vbd_muscle_demo.png", dpi=150)
-    print("Plot saved to output/vbd_muscle_demo.png")
-    plt.close(fig)
-
-
-# ============================================================================
-# Demo
-# ============================================================================
-
-def run_demo(device="cuda:0"):
-    """Run VBD muscle demo with OpenSim comparison."""
-
-    # --- Parameters ---
-    muscle_length = 0.30    # m
-    muscle_radius = 0.01    # m
-    ball_mass = 0.5         # kg
-    sigma0 = 300_000.0      # Pa (peak isometric stress)
-    mu = 5_000.0            # Pa (shear modulus)
-    lmbd = 500_000.0        # Pa (bulk modulus)
-    k_damp = 0.01
-    density = 1060.0        # kg/m^3
-    dt = 0.001              # 1 ms
-    n_iterations = 20
-    t_end = 0.5             # s
-    n_steps = int(t_end / dt)
-
-    # Excitation: ramp 0->1 over 0.1s, then hold at 1.0
-    def excitation_func(t):
-        return min(t / 0.1, 1.0)
-
-    # --- Check device ---
-    try:
-        wp.zeros(1, dtype=float, device=device)
-    except Exception:
-        device = "cpu"
-        print("CUDA not available, falling back to CPU")
-
-    # ==========================================================
-    # VBD simulation
-    # ==========================================================
-    print("=" * 60)
-    print("VBD Muscle Demo")
-    print("=" * 60)
-
-    builder = ModelBuilder()
-    top_ids, bottom_ids = builder.add_soft_cylinder(
-        length=muscle_length, radius=muscle_radius,
-        n_axial=6, n_radial=2, n_circ=8,
-        mu=mu, lmbd=lmbd, k_damp=k_damp,
-        sigma0=sigma0,
-        density=density,
-        fix_top=True,
-        ball_mass=ball_mass,
-    )
-
-    model = builder.finalize(device=device)
-    build_greedy_coloring(model, builder.tet_indices)
-
-    solver = SolverVBD(model, iterations=n_iterations)
-    state_in = model.state()
-    state_out = model.state()
-
-    # Cache tet data on CPU for fiber extraction
-    tet_idx_np = np.array(builder.tet_indices, dtype=int)
-    tet_poses_np = np.array(builder.tet_poses)
-    fiber_dirs_np = np.array(builder.tet_fiber_dirs)
-
-    print(f"Cylinder mesh: {model.particle_count} vertices, "
-          f"{len(builder.tet_indices)} tets")
-    print(f"Top vertices: {len(top_ids)}, Bottom vertices: {len(bottom_ids)}")
-    print(f"Parameters: sigma0={sigma0}, mu={mu}, lmbd={lmbd}, "
-          f"ball_mass={ball_mass}, dt={dt}")
-    print(f"Running {n_steps} VBD steps...")
-
-    vbd_times = []
-    vbd_positions = []
-    vbd_fiber_data = []
-    activation = 0.0
-
-    t0 = time.time()
-    for step in range(n_steps):
-        t = step * dt
-        exc = excitation_func(t)
-        activation = activation_dynamics_step(exc, activation, dt)
-
-        solver.step(state_in, state_out, dt, activation=activation)
-        state_in, state_out = state_out, state_in
-
-        # Record bottom vertex average Y and fiber data
-        pos_np = state_in.particle_q.numpy()
-        bottom_y = np.mean([pos_np[bid][1] for bid in bottom_ids])
-        vbd_times.append(t + dt)
-        vbd_positions.append(bottom_y)
-
-        # Sample fiber data every 5 steps (avoid overhead)
-        if (step + 1) % 5 == 0 or step == 0:
-            fd = compute_vbd_fiber_data(pos_np, tet_idx_np, tet_poses_np,
-                                        fiber_dirs_np, activation)
-            vbd_fiber_data.append(fd)
-        else:
-            vbd_fiber_data.append(vbd_fiber_data[-1] if vbd_fiber_data else
-                                  {'l_mean': 1.0, 'l_min': 1.0, 'l_max': 1.0,
-                                   'f_active': 0.0, 'f_passive': 0.0, 'f_total': 0.0})
-
-        if (step + 1) % 50 == 0:
-            print(f"  Step {step+1:4d}/{n_steps}: t={t+dt:.4f}, "
-                  f"a={activation:.4f}, bottom_y={bottom_y:.6f}, "
-                  f"l~={vbd_fiber_data[-1]['l_mean']:.4f}")
-
-    elapsed = time.time() - t0
-    print(f"VBD simulation done in {elapsed:.2f}s")
-
-    vbd_t = np.array(vbd_times)
-    vbd_y = np.array(vbd_positions)
-
-    # ==========================================================
-    # OpenSim comparison
-    # ==========================================================
-    osim_data = None
-    try:
-        osim_data = build_and_run_opensim(
-            muscle_length, ball_mass, sigma0, muscle_radius,
-            excitation_func, t_end, dt=dt)
-    except Exception as e:
-        print(f"OpenSim comparison failed: {e}")
-        import traceback
-        traceback.print_exc()
-
-    # ==========================================================
-    # Plot results
-    # ==========================================================
-    plot_results(vbd_t, vbd_y, vbd_fiber_data, osim_data)
-
-    print("\nDone.")
-
-
-if __name__ == "__main__":
-    run_demo()

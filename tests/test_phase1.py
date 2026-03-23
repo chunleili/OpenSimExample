@@ -8,22 +8,12 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import numpy as np
-from vbd_muscle.dgf_curves import (
+from vbd_muscle import (
     active_force_length, active_force_length_deriv,
     passive_force_length, passive_force_length_deriv,
     force_velocity,
+    activation_dynamics,
 )
-from vbd_muscle.fem import (
-    compute_rest_data, compute_deformation_gradient,
-    get_b_vec, vertex_gradient_from_pk1,
-)
-from vbd_muscle.constitutive import (
-    neo_hookean_energy, neo_hookean_pk1,
-    fiber_pk1, total_pk1, total_energy,
-    vertex_hessian_fd,
-)
-from vbd_muscle.mesh import generate_box_mesh
-from vbd_muscle.activation import activation_dynamics
 
 PASS = "PASS"
 FAIL = "FAIL"
