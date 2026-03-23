@@ -251,6 +251,12 @@ def passive_force_length_wp(l_norm: float) -> float:
     return (wp.exp(exponent) - offset) / denom
 
 @wp.func
+def force_velocity_wp(v_norm: float) -> float:
+    v_clamped = wp.clamp(v_norm, -1.0, 1.0)
+    inner = d2_fv * v_clamped + d3_fv
+    return d1_fv * wp.log(inner + wp.sqrt(inner * inner + 1.0)) + d4_fv
+
+@wp.func
 def evaluate_snh_fiber_force_and_hessian(
     tet_id: int,
     v_order: int,
@@ -496,6 +502,25 @@ def apply_particle_displacements(
 
 
 @wp.kernel
+def snapshot_fiber_lengths(
+    pos: wp.array(dtype=wp.vec3),
+    tet_indices: wp.array(dtype=wp.int32, ndim=2),
+    tet_poses: wp.array(dtype=wp.mat33),
+    tet_fiber_dirs: wp.array(dtype=wp.vec3),
+    fiber_length_out: wp.array(dtype=float),
+):
+    tet_id = wp.tid()
+    v0 = pos[tet_indices[tet_id, 0]]
+    v1 = pos[tet_indices[tet_id, 1]]
+    v2 = pos[tet_indices[tet_id, 2]]
+    v3 = pos[tet_indices[tet_id, 3]]
+    Ds = wp.matrix_from_cols(v1 - v0, v2 - v0, v3 - v0)
+    F = Ds * tet_poses[tet_id]
+    Fd0 = F * tet_fiber_dirs[tet_id]
+    fiber_length_out[tet_id] = wp.max(wp.length(Fd0), 1.0e-8)
+
+
+@wp.kernel
 def update_velocity(
     dt: float,
     pos_prev: wp.array(dtype=wp.vec3),
@@ -591,12 +616,25 @@ class ModelBuilder:
             m.tet_materials = wp.array(self.tet_materials, dtype=wp.float32, device=device)
             m.tet_fiber_dirs = wp.array(self.tet_fiber_dirs, dtype=wp.vec3, device=device)
             m.tet_sigma0 = wp.array(self.tet_sigma0_list, dtype=wp.float32, device=device)
+
+            # Compute initial fiber lengths from rest positions
+            n_tets = len(self.tet_indices)
+            init_fl = np.ones(n_tets, dtype=np.float32)
+            pos_np = np.array(self.particle_q)
+            for e in range(n_tets):
+                i, j, k, l = self.tet_indices[e]
+                Ds = np.column_stack([pos_np[j] - pos_np[i], pos_np[k] - pos_np[i], pos_np[l] - pos_np[i]])
+                F = Ds @ np.array(self.tet_poses[e])
+                d0 = np.array(self.tet_fiber_dirs[e])
+                init_fl[e] = max(np.linalg.norm(F @ d0), 1e-8)
+            m.tet_fiber_length_prev = wp.array(init_fl, dtype=wp.float32, device=device)
         else:
             m.tet_indices = None
             m.tet_poses = None
             m.tet_materials = None
             m.tet_fiber_dirs = None
             m.tet_sigma0 = None
+            m.tet_fiber_length_prev = None
 
         m.particle_adjacency = self._build_adjacency(n, device)
         m.particle_color_groups = []
@@ -695,7 +733,7 @@ class ModelBuilder:
 
 
 # ============================================================================
-# Graph coloring (simple greedy)
+# Graph coloring 
 # ============================================================================
 
 def build_mcs_coloring(model, tet_indices_list):
