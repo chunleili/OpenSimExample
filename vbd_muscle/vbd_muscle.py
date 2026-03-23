@@ -323,7 +323,9 @@ def evaluate_snh_fiber_force_and_hessian(
         fL = active_force_length_wp(l_tilde)
         fPE = passive_force_length_wp(l_tilde)
 
-        # Force-velocity from finite-difference
+        # Force-velocity from finite-difference.
+        # fV is recomputed each VBD iteration from evolving l_tilde against
+        # the start-of-step snapshot l_prev (semi-implicit treatment).
         l_prev = fiber_length_prev[tet_id]
         v_norm = wp.clamp((l_tilde - l_prev) / (dt * v_max), -1.0, 1.0)
         fV = force_velocity_wp(v_norm)
@@ -788,6 +790,7 @@ class SolverVBD:
 
     def step(self, state_in: State, state_out: State, dt: float,
              activation: float = 0.0, v_max: float = 10.0):
+        """Advance one time step. v_max is in optimal-fiber-lengths/second."""
         model = self.model
 
         # Snapshot fiber lengths for force-velocity
