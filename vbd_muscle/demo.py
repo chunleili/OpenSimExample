@@ -163,6 +163,42 @@ def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None):
     print("Plot saved to output/vbd_muscle_demo.png")
     plt.close(fig)
 
+    # --- Save CSV data ---
+    import csv
+
+    # VBD data
+    vbd_csv = "output/vbd_muscle_demo_vbd.csv"
+    with open(vbd_csv, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["time", "ball_y", "norm_fiber_length", "f_active", "f_passive", "f_total"])
+        for i in range(len(vbd_t)):
+            w.writerow([vbd_t[i], vbd_y[i], vbd_l_mean[i],
+                        vbd_f_active[i], vbd_f_passive[i], vbd_f_total[i]])
+    print(f"VBD CSV saved to {vbd_csv}")
+
+    # OpenSim data
+    if has_osim:
+        fmax = osim_data.get('max_iso_force', 1.0)
+        osim_csv = "output/vbd_muscle_demo_opensim.csv"
+        with open(osim_csv, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["time", "ball_y", "norm_fiber_length",
+                         "f_active_norm", "f_passive_norm", "f_total_norm",
+                         "f_active_raw", "f_passive_raw", "f_total_raw", "max_iso_force"])
+            for i in range(len(osim_data['times'])):
+                w.writerow([
+                    osim_data['times'][i], osim_data['positions'][i],
+                    osim_data['norm_fiber_lengths'][i],
+                    osim_data['active_forces'][i] / fmax,
+                    osim_data['passive_forces'][i] / fmax,
+                    osim_data['forces'][i] / fmax,
+                    osim_data['active_forces'][i],
+                    osim_data['passive_forces'][i],
+                    osim_data['forces'][i],
+                    fmax,
+                ])
+        print(f"OpenSim CSV saved to {osim_csv}")
+
 
 # ============================================================================
 # Demo
@@ -282,7 +318,7 @@ def run_demo(device="cuda:0"):
     osim_data = None
     try:
         print("Running OpenSim comparison...")
-        from example_opensim import osim_sliding_ball
+        from .example_opensim import osim_sliding_ball
         osim_data = osim_sliding_ball(
             muscle_length, ball_mass, sigma0, muscle_radius,
             excitation_func, t_end, dt=dt)
