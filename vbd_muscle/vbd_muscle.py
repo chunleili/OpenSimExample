@@ -271,6 +271,8 @@ def evaluate_snh_fiber_force_and_hessian(
     fiber_dir: wp.vec3,
     sigma0: float,
     activation: float,
+    fiber_length_prev: wp.array(dtype=float),
+    v_max: float,
 ) -> tuple[wp.vec3, wp.mat33]:
     # ============ Get Vertices ============
     v0 = pos[tet_indices[tet_id, 0]]
@@ -320,7 +322,13 @@ def evaluate_snh_fiber_force_and_hessian(
 
         fL = active_force_length_wp(l_tilde)
         fPE = passive_force_length_wp(l_tilde)
-        f_total = sigma0 * (activation * fL + fPE)
+
+        # Force-velocity from finite-difference
+        l_prev = fiber_length_prev[tet_id]
+        v_norm = wp.clamp((l_tilde - l_prev) / (dt * v_max), -1.0, 1.0)
+        fV = force_velocity_wp(v_norm)
+
+        f_total = sigma0 * (activation * fL * fV + fPE)
 
         # PK1_fiber = (f_total / l_tilde) * outer(Fd0, d0)
         # Flatten to vec9: P_fiber[col][row] pattern
@@ -441,6 +449,8 @@ def solve_elasticity(
     tet_fiber_dirs: wp.array(dtype=wp.vec3),
     tet_sigma0: wp.array(dtype=float),
     activation: float,
+    fiber_length_prev: wp.array(dtype=float),
+    v_max: float,
     # output
     particle_displacements: wp.array(dtype=wp.vec3),
 ):
@@ -478,6 +488,8 @@ def solve_elasticity(
                     tet_fiber_dirs[nei_tet_index],
                     tet_sigma0[nei_tet_index],
                     activation,
+                    fiber_length_prev,
+                    v_max,
                 )
                 f += f_tet
                 h += h_tet
@@ -774,8 +786,25 @@ class SolverVBD:
         self.model = model
         self.iterations = iterations
 
-    def step(self, state_in: State, state_out: State, dt: float, activation: float = 0.0):
+    def step(self, state_in: State, state_out: State, dt: float,
+             activation: float = 0.0, v_max: float = 10.0):
         model = self.model
+
+        # Snapshot fiber lengths for force-velocity
+        if model.tet_fiber_length_prev is not None:
+            n_tets = model.tet_indices.shape[0]
+            wp.launch(
+                kernel=snapshot_fiber_lengths,
+                dim=n_tets,
+                inputs=[
+                    state_in.particle_q,
+                    model.tet_indices,
+                    model.tet_poses,
+                    model.tet_fiber_dirs,
+                ],
+                outputs=[model.tet_fiber_length_prev],
+                device=model.device,
+            )
 
         # Forward step (inertia prediction)
         wp.launch(
@@ -821,6 +850,8 @@ class SolverVBD:
                         model.tet_fiber_dirs,
                         model.tet_sigma0,
                         activation,
+                        model.tet_fiber_length_prev,
+                        v_max,
                     ],
                     outputs=[model.particle_displacements],
                     device=model.device,
