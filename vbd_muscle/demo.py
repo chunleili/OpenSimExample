@@ -211,8 +211,8 @@ def plot_results(vbd_t, vbd_y, vbd_fiber, osim_data=None, label="default"):
 # ============================================================================
 
 def run_demo(device="cuda:0", label="default", mu=5_000.0, lmbd=500_000.0,
-             t_end=0.5, excitation_ramp=0.1, n_iterations=50, osim_data=None):
-    """Run VBD muscle demo with OpenSim comparison."""
+             t_end=0.5, excitation_ramp=0.1, n_iterations=50):
+    """Run VBD muscle simulation. Returns dict with VBD results and params."""
     import warp as wp
 
     # --- Parameters ---
@@ -311,38 +311,49 @@ def run_demo(device="cuda:0", label="default", mu=5_000.0, lmbd=500_000.0,
     vbd_t = np.array(vbd_times)
     vbd_y = np.array(vbd_positions)
 
-    # ==========================================================
-    # OpenSim comparison
-    # ==========================================================
-    if osim_data is None:
-        try:
-            print("Running OpenSim comparison...")
-            from .example_opensim import osim_sliding_ball
-            osim_data = osim_sliding_ball(
-                muscle_length, ball_mass, sigma0, muscle_radius,
-                excitation_func, t_end, dt=dt)
-        except Exception as e:
-            print(f"OpenSim comparison failed: {e}")
-            import traceback
-            traceback.print_exc()
-    else:
-        print("Reusing provided OpenSim data.")
+    print("\nVBD demo done.")
+    return {
+        'vbd_t': vbd_t,
+        'vbd_y': vbd_y,
+        'vbd_fiber_data': vbd_fiber_data,
+        'muscle_length': muscle_length,
+        'ball_mass': ball_mass,
+        'sigma0': sigma0,
+        'muscle_radius': muscle_radius,
+        'excitation_func': excitation_func,
+        't_end': t_end,
+        'dt': dt,
+    }
 
-    # ==========================================================
-    # Plot results
-    # ==========================================================
-    plot_results(vbd_t, vbd_y, vbd_fiber_data, osim_data, label=label)
 
-    print("\nDone.")
-    return osim_data
+def run_opensim(result):
+    """Run OpenSim comparison using params from a run_demo result."""
+    try:
+        print("Running OpenSim comparison...")
+        from .example_opensim import osim_sliding_ball
+        return osim_sliding_ball(
+            result['muscle_length'], result['ball_mass'],
+            result['sigma0'], result['muscle_radius'],
+            result['excitation_func'], result['t_end'],
+            dt=result['dt'])
+    except Exception as e:
+        print(f"OpenSim comparison failed: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
 
 
 if __name__ == "__main__":
     # Run 1: default params with fV
-    osim = run_demo(label="default")
+    r1 = run_demo(label="default")
+    osim = run_opensim(r1)
+    plot_results(r1['vbd_t'], r1['vbd_y'], r1['vbd_fiber_data'], osim, label="default")
 
     # Run 2: low SNH stiffness (reuse OpenSim -- same t_end and excitation)
-    run_demo(label="low_snh", mu=500.0, lmbd=50_000.0, osim_data=osim)
+    r2 = run_demo(label="low_snh", mu=500.0, lmbd=50_000.0)
+    plot_results(r2['vbd_t'], r2['vbd_y'], r2['vbd_fiber_data'], osim, label="low_snh")
 
     # Run 3: quasi-static (re-run OpenSim -- different t_end and excitation_ramp)
-    run_demo(label="quasistatic", t_end=2.0, excitation_ramp=1.0)
+    r3 = run_demo(label="quasistatic", t_end=2.0, excitation_ramp=1.0)
+    osim3 = run_opensim(r3)
+    plot_results(r3['vbd_t'], r3['vbd_y'], r3['vbd_fiber_data'], osim3, label="quasistatic")
