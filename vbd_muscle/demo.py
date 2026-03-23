@@ -19,13 +19,6 @@ from .vbd_muscle import (
 # Fiber data extraction
 # ============================================================================
 
-def activation_dynamics_step(excitation, activation, dt, tau_a=0.015, tau_d=0.060):
-    """One implicit Euler step of DGF activation dynamics."""
-    tau = tau_a + (tau_d - tau_a) * 0.5 * (1.0 - np.tanh(10.0 * (excitation - activation)))
-    a_new = (activation + dt * excitation / tau) / (1.0 + dt / tau)
-    return float(np.clip(a_new, 0.0, 1.0))
-
-
 def compute_vbd_fiber_data(pos_np, tet_indices_np, tet_poses_np, fiber_dirs_np,
                            activation, dt=0.001, v_max=10.0, l_prev_mean=None):
     """Compute fiber stretch and normalized forces from current VBD state.
@@ -64,7 +57,7 @@ def compute_vbd_fiber_data(pos_np, tet_indices_np, tet_poses_np, fiber_dirs_np,
         'l_max': float(stretches.max()),
         'f_active': float(f_active.mean()),
         'f_passive': float(f_passive.mean()),
-        'f_total': float((f_active + f_passive).mean()),
+        'f_total': float((f_active + f_passive).mean()),  # F-L only; fV reported separately
         'f_velocity': fv,
     }
 
@@ -233,7 +226,7 @@ def run_demo(device="cuda:0", label="default", mu=5_000.0, lmbd=500_000.0,
     n_steps = int(t_end / dt)
 
     # Excitation: ramp 0->1 over excitation_ramp seconds, then hold at 1.0
-    excitation_func = lambda t: min(t / excitation_ramp, 1.0)
+    excitation_func = (lambda t: 1.0) if excitation_ramp <= 0 else (lambda t: min(t / excitation_ramp, 1.0))
 
     # --- Check device ---
     try:
@@ -290,7 +283,7 @@ def run_demo(device="cuda:0", label="default", mu=5_000.0, lmbd=500_000.0,
     for step in range(n_steps):
         t = step * dt
         exc = excitation_func(t)
-        activation = activation_dynamics_step(exc, activation, dt)
+        activation = float(activation_dynamics(exc, activation, dt))
 
         solver.step(state_in, state_out, dt, activation=activation, v_max=10.0)
         state_in, state_out = state_out, state_in
