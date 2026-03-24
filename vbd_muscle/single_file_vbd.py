@@ -3,6 +3,9 @@ This is based on NVIDIA Newton's VBD. I deleted some irrelevant part and only ke
 """
 
 
+import warnings
+from enum import Enum
+
 import warp as wp
 import numpy as np
 import os
@@ -1428,13 +1431,154 @@ class UsdTetExporter:
         self.stage.GetRootLayer().Save()
 
 
+# ---------------------------------------------------------------------------- #
+#                              graph coloring                                   #
+# ---------------------------------------------------------------------------- #
+
+class ColoringAlgorithm(Enum):
+    MCS = 0
+    GREEDY = 1
+
+
+@wp.kernel
+def _count_color_group_size(
+    colors: wp.array(dtype=int),
+    group_sizes: wp.array(dtype=int),
+):
+    for particle_idx in range(colors.shape[0]):
+        particle_color = colors[particle_idx]
+        group_sizes[particle_color] = group_sizes[particle_color] + 1
+
+
+@wp.kernel
+def _fill_color_groups(
+    colors: wp.array(dtype=int),
+    group_fill_count: wp.array(dtype=int),
+    group_offsets: wp.array(dtype=int),
+    color_groups_flatten: wp.array(dtype=int),
+):
+    for particle_idx in range(colors.shape[0]):
+        particle_color = colors[particle_idx]
+        group_offset = group_offsets[particle_color]
+        group_idx = group_fill_count[particle_color]
+        color_groups_flatten[group_idx + group_offset] = wp.int32(particle_idx)
+        group_fill_count[particle_color] = group_idx + 1
+
+
+def _convert_to_color_groups(num_colors, particle_colors) -> list:
+    group_sizes = wp.zeros(shape=(num_colors,), dtype=int, device="cpu")
+    wp.launch(kernel=_count_color_group_size, inputs=[particle_colors, group_sizes], device="cpu", dim=1)
+
+    group_sizes_np = group_sizes.numpy()
+    group_offsets_np = np.concatenate([np.array([0]), np.cumsum(group_sizes_np)])
+    group_offsets = wp.array(group_offsets_np, dtype=int, device="cpu")
+
+    group_fill_count = wp.zeros(shape=(num_colors,), dtype=int, device="cpu")
+    color_groups_flatten = wp.empty(shape=(group_sizes_np.sum(),), dtype=int, device="cpu")
+    wp.launch(
+        kernel=_fill_color_groups,
+        inputs=[particle_colors, group_fill_count, group_offsets, color_groups_flatten],
+        device="cpu",
+        dim=1,
+    )
+
+    color_groups_flatten_np = color_groups_flatten.numpy()
+    color_groups = []
+    for color_idx in range(num_colors):
+        color_groups.append(color_groups_flatten_np[group_offsets_np[color_idx]:group_offsets_np[color_idx + 1]])
+    return color_groups
+
+
+def _canonicalize_edges_np(edges_np: np.ndarray) -> np.ndarray:
+    if edges_np.size == 0:
+        return np.empty((0, 2), dtype=np.int32)
+    edges_sorted = np.sort(edges_np, axis=1)
+    edges_unique = np.unique(edges_sorted, axis=0)
+    return edges_unique.astype(np.int32)
+
+
+def _construct_tetmesh_graph_edges(tet_indices: np.ndarray, tet_active_mask=None) -> np.ndarray:
+    if tet_indices is None:
+        edges_np = np.empty((0, 2), dtype=np.int32)
+    else:
+        if isinstance(tet_indices, wp.array):
+            tet_np = tet_indices.numpy()
+        else:
+            tet_np = np.asarray(tet_indices, dtype=np.int32)
+
+        if tet_active_mask is not None:
+            mask_arr = np.asarray(tet_active_mask, dtype=bool)
+            if mask_arr.ndim == 0:
+                if not mask_arr:
+                    tet_np = tet_np[:0]
+            else:
+                tet_np = tet_np[mask_arr]
+
+        if tet_np.size == 0:
+            edges_np = np.empty((0, 2), dtype=np.int32)
+        else:
+            v0, v1, v2, v3 = tet_np[:, 0], tet_np[:, 1], tet_np[:, 2], tet_np[:, 3]
+            edges_np = np.stack([
+                np.stack([v0, v1], axis=1),
+                np.stack([v0, v2], axis=1),
+                np.stack([v0, v3], axis=1),
+                np.stack([v1, v2], axis=1),
+                np.stack([v1, v3], axis=1),
+                np.stack([v2, v3], axis=1),
+            ], axis=0).reshape(-1, 2)
+    edges_np = _canonicalize_edges_np(edges_np)
+    return edges_np
+
+
+def _color_graph(
+    num_nodes,
+    graph_edge_indices: wp.array,
+    balance_colors: bool = True,
+    target_max_min_color_ratio: float = 1.1,
+    algorithm: ColoringAlgorithm = ColoringAlgorithm.MCS,
+) -> list:
+    if num_nodes == 0:
+        return []
+
+    particle_colors = wp.empty(shape=(num_nodes,), dtype=wp.int32, device="cpu")
+
+    if graph_edge_indices.device.is_cpu:
+        indices = graph_edge_indices
+    else:
+        indices = wp.clone(graph_edge_indices, device="cpu")
+
+    num_colors = wp._src.context.runtime.core.wp_graph_coloring(
+        num_nodes,
+        indices.__ctype__(),
+        algorithm.value,
+        particle_colors.__ctype__(),
+    )
+
+    if balance_colors:
+        max_min_ratio = wp._src.context.runtime.core.wp_balance_coloring(
+            num_nodes,
+            indices.__ctype__(),
+            num_colors,
+            target_max_min_color_ratio,
+            particle_colors.__ctype__(),
+        )
+        if max_min_ratio > target_max_min_color_ratio and wp.config.verbose:
+            warnings.warn(
+                f"Color balancing terminated early: max/min ratio {max_min_ratio:.3f} "
+                f"exceeds target {target_max_min_color_ratio:.3f}. "
+                "The graph may not be further optimizable.",
+                stacklevel=2,
+            )
+
+    return _convert_to_color_groups(num_colors, particle_colors)
+
+
 def build_particle_coloring(model: Model, tet_indices: list, tet_active_mask=None):
     """Build MCS graph coloring from tet connectivity and assign to model."""
-    from .graph_coloring import construct_tetmesh_graph_edges, color_graph, ColoringAlgorithm
     tet_indices_np = np.array(tet_indices, dtype=np.int32)
-    edges_np = construct_tetmesh_graph_edges(tet_indices_np, tet_active_mask=tet_active_mask)
+    edges_np = _construct_tetmesh_graph_edges(tet_indices_np, tet_active_mask=tet_active_mask)
     edges_wp = wp.array(edges_np, dtype=int, device="cpu")
-    color_groups_np = color_graph(model.particle_count, edges_wp, algorithm=ColoringAlgorithm.MCS)
+    color_groups_np = _color_graph(model.particle_count, edges_wp, algorithm=ColoringAlgorithm.MCS)
     model.particle_color_groups = [wp.array(g, dtype=wp.int32, device=model.device) for g in color_groups_np]
     print(f"Graph coloring (MCS): {model.particle_count} vertices -> {len(color_groups_np)} colors")
 
@@ -1443,7 +1587,7 @@ def build_particle_coloring(model: Model, tet_indices: list, tet_active_mask=Non
 #                                    example                                   #
 # ---------------------------------------------------------------------------- #
 class Example:
-    def __init__(self, device: str):
+    def __init__(self, device: str, exporter: str = "ply"):
         self.device = device
 
         builder = ModelBuilder()
@@ -1481,14 +1625,18 @@ class Example:
         tet_indices_np = np.array(builder.tet_indices, dtype=np.int32)
         self.surface_faces = extract_surface_triangles(tet_indices_np)
 
-        # exporter
+        # exporter: "ply", "usd", or "usda" (ply is always available as fallback)
+        self.exporter = exporter.lower()
+        self.usd_exporter = None
         self.output_dir = "output/ply"
         os.makedirs(self.output_dir, exist_ok=True)
-        try: 
-            self.usd_exporter=UsdTetExporter(builder.tet_indices, usd_path="output/anim.usda", prim_path="/tet", fps=24, start_frame=0)
-        except Exception as e:
-            print(f"USD export unavailable, falling back to PLY output: {e}")
-            self.usd_exporter = None
+        if self.exporter in ("usd", "usda"):
+            try:
+                ext = self.exporter  # "usd" or "usda"
+                usd_path = f"output/anim.{ext}"
+                self.usd_exporter = UsdTetExporter(builder.tet_indices, usd_path=usd_path, prim_path="/tet", fps=24, start_frame=0)
+            except Exception as e:
+                print(f"USD export unavailable, falling back to PLY: {e}")
 
     def step(self, dt):
         for _ in range(self.nsubsteps):
@@ -1498,10 +1646,9 @@ class Example:
     def save_frame(self, frame: int):
         """Save current particle positions."""
         positions = self.state_in.particle_q.numpy()
-        try:
+        if self.usd_exporter:
             self.usd_exporter.save_frame(positions, frame)
-            print(f"Saved frame {frame} to {self.usd_exporter.usd_path}")
-        except Exception as e:
+        else:
             filename = os.path.join(self.output_dir, f"frame_{frame:04d}.ply")
             save_ply(filename, positions, self.surface_faces)
 
@@ -1537,10 +1684,12 @@ class Example:
         self.save_frame(num_steps)
         if self.usd_exporter:
             self.usd_exporter.finalize()
-        print(f"\nDone. Frames saved to {self.output_dir}/")
+            print(f"\nDone. Frames saved to {self.usd_exporter.usd_path}")
+        else:
+            print(f"\nDone. Frames saved to {self.output_dir}/")
 
 
 if __name__ == "__main__":
     wp.init()
-    example = Example(device="cuda:0")
+    example = Example(device="cuda:0", exporter="ply")  # "ply", "usd", or "usda"
     example.run()
